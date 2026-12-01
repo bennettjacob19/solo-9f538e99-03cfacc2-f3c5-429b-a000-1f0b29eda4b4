@@ -12,6 +12,11 @@ Scenarios exercised (the acceptance points from the spec):
   5. Corrupt image: HTTP 422 with the offending filename, no cursor advance,
      and the same batch succeeds after the file is repaired.
   6. /docs is served.
+  7. Loss reports: confirmed batches only, generation-order values, exact
+     count, whole-batch replacement, rejection of bad values.
+  8. Add-on sessions: K highest losses (ties by filename), rejection below
+     K reported losses, source session usable while picking, creation before
+     and after correcting losses, restart resumes the pinned roster.
 
 The script provisions its own temp directories and starts/stops uvicorn
 itself, so it can also run against the container image by pointing
@@ -240,9 +245,131 @@ def main() -> None:
     finally:
         log2 = stop(proc)
 
+    # ------------------------------------------- losses + add-on (fresh DB)
+    print("[9] loss reports and add-on selection (dedicated DB, pristine images)")
+    addon_db = work / "addon.db"
+    proc = spawn_server(args.python, image_dir, addon_db, args.port, build_delay=0.0)
+    try:
+        src = httpx.post(f"{base}/sessions", json={"seed": 33, "batch_size": 3}).json()
+        src_id = src["session_id"]
+
+        b0 = httpx.get(f"{base}/sessions/{src_id}/batches/next").json()
+        names0 = [i["filename"] for i in b0["items"]]
+        check(b0["batch_idx"] == 0 and len(names0) == 3, "source batch 0 fetched")
+        bad = httpx.post(f"{base}/sessions/{src_id}/losses",
+                         json={"batch_idx": 0, "losses": [0.5, 0.4, 0.3]})
+        check(bad.status_code == 409 and bad.json()["code"] == "batch_not_confirmed",
+              "loss report for an unconfirmed batch is refused")
+        check(httpx.post(f"{base}/sessions/{src_id}/confirm",
+                         json={"batch_idx": 0}).status_code == 200, "confirm source batch 0")
+        ok = httpx.post(f"{base}/sessions/{src_id}/losses",
+                        json={"batch_idx": 0, "losses": [0.5, 0.4, 0.3]})
+        check(ok.status_code == 200 and ok.json()["images"] == names0,
+              "report stored against generation-order filenames")
+
+        b1 = httpx.get(f"{base}/sessions/{src_id}/batches/next").json()
+        names1 = [i["filename"] for i in b1["items"]]
+        check(b1["batch_idx"] == 1, "source batch 1 fetched")
+        check(httpx.post(f"{base}/sessions/{src_id}/confirm",
+                         json={"batch_idx": 1}).status_code == 200, "confirm source batch 1")
+        check(httpx.post(f"{base}/sessions/{src_id}/losses",
+                         json={"batch_idx": 1, "losses": [2.0, 1.0, 0.0]}).status_code == 200,
+              "second batch losses reported")
+
+        r = httpx.post(f"{base}/sessions/{src_id}/losses",
+                       json={"batch_idx": 0, "losses": [0.5, 0.4]})
+        check(r.status_code == 422 and r.json()["code"] == "loss_count_mismatch",
+              "wrong loss count is refused")
+        check(httpx.get(f"{base}/sessions/{src_id}/losses/0").json()["losses"]
+              == [0.5, 0.4, 0.3], "failed report left old losses untouched")
+        r = httpx.post(f"{base}/sessions/{src_id}/losses",
+                       json={"batch_idx": 0, "losses": [1, -2, 3]})
+        check(r.status_code == 422 and r.json()["code"] == "invalid_loss",
+              "negative loss is refused")
+
+        r = httpx.post(f"{base}/sessions/{src_id}/addon", json={"k": 7})
+        check(r.status_code == 422 and r.json()["code"] == "insufficient_losses",
+              "K larger than the reported image count is refused")
+
+        # Creation BEFORE correcting losses: top values are 2.0/1.0 (batch 1).
+        pre = httpx.post(f"{base}/sessions/{src_id}/addon", json={"k": 4}).json()
+        selected_pre = pre["selected_images"]
+        check(pre["kind"] == "addon" and pre["next_batch"] == 0,
+              "add-on starts at its first batch")
+        check(pre["seed"] == 33 and pre["batch_size"] == 3,
+              "add-on reuses the source seed and batch size")
+        check(selected_pre[:2] == [names1[0], names1[1]],
+              f"highest losses picked first: {selected_pre}")
+        check(set(selected_pre[2:]) == set(names0[:2]), "remaining slots are 0.5/0.4")
+
+        # While a source batch stays fetchable, correct losses for both batches.
+        b2 = httpx.get(f"{base}/sessions/{src_id}/batches/next").json()
+        check(b2["batch_idx"] == 2, "source still delivers batch 2 during add-on work")
+        check(httpx.post(f"{base}/sessions/{src_id}/losses",
+                         json={"batch_idx": 0, "losses": [9.0, 8.0, 7.0]}).json()
+              ["replaced_existing_report"] is True, "batch 0 losses corrected")
+        check(httpx.post(f"{base}/sessions/{src_id}/losses",
+                         json={"batch_idx": 1, "losses": [0.1, 0.1, 0.1]}).status_code == 200,
+              "batch 1 losses corrected")
+
+        # Creation AFTER correction: batch 0's 9/8/7 win; same K, new session.
+        post = httpx.post(f"{base}/sessions/{src_id}/addon", json={"k": 4}).json()
+        check(post["session_id"] != pre["session_id"],
+              "a later creation is a separate new session")
+        check(post["selected_images"] == names0 + [sorted(names1)[0]],
+              f"corrected losses drive the new selection: {post['selected_images']}")
+
+        # The add-on session runs through the ordinary fetch/confirm endpoints.
+        a0 = httpx.get(f"{base}/sessions/{post['session_id']}/batches/next").json()
+        check(a0["batch_idx"] == 0 and len(a0["items"]) == 3,
+              "add-on batch 0 has 3 of the 4 selected images")
+        check(set(i["filename"] for i in a0["items"]) == set(post["selected_images"][:3]),
+              "add-on batch 0 only contains selected images")
+        check(httpx.post(f"{base}/sessions/{post['session_id']}/confirm",
+                         json={"batch_idx": 0}).status_code == 200, "confirm add-on batch 0")
+        a1 = httpx.get(f"{base}/sessions/{post['session_id']}/batches/next").json()
+        check(a1["batch_idx"] == 1 and len(a1["items"]) == 1,
+              "add-on batch 1 is the short last batch")
+        addon_sha = a1["batch_sha256"]
+        addon_items = [(i["filename"], i["sha256"], i["crop_left"], i["crop_top"])
+                       for i in a1["items"]]
+        addon_id = post["session_id"]
+        addon_roster = post["selected_images"]
+        check(httpx.post(f"{base}/sessions/{addon_id}/losses",
+                         json={"batch_idx": 0, "losses": [1, 1, 1]}).status_code == 403,
+              "add-on sessions do not accept loss reports")
+
+        print("[10] restart: add-on keeps its pinned roster and confirmation progress")
+    finally:
+        log3 = stop(proc)
+
+    proc = spawn_server(args.python, image_dir, addon_db, args.port, build_delay=0.0)
+    try:
+        detail = httpx.get(f"{base}/sessions/{addon_id}").json()
+        check(detail["kind"] == "addon" and detail["selected_images"] == addon_roster,
+              "restart restores the fixed add-on roster")
+        check(detail["next_batch"] == 1, "restart resumes at the unconfirmed add-on batch")
+        again = httpx.get(f"{base}/sessions/{addon_id}/batches/next").json()
+        check(again["batch_idx"] == 1 and again["batch_sha256"] == addon_sha,
+              "add-on batch bytes identical after restart")
+        check([(i["filename"], i["sha256"], i["crop_left"], i["crop_top"])
+               for i in again["items"]] == addon_items,
+              "add-on batch names/crops/hashes identical after restart")
+        check(httpx.post(f"{base}/sessions/{addon_id}/confirm",
+                         json={"batch_idx": 1}).status_code == 200, "finish add-on session")
+        check(httpx.get(f"{base}/sessions/{addon_id}/batches/next").status_code == 409,
+              "add-on session fully confirmed -> 409")
+        # Source losses still available after restart (for another add-on).
+        check(httpx.get(f"{base}/sessions/{src_id}/losses/0").json()["losses"]
+              == [9.0, 8.0, 7.0], "source loss reports survive restart")
+    finally:
+        log4 = stop(proc)
+
     print(f"\nALL SMOKE CHECKS PASSED (artifacts left in {work})")
     (work / "server1.log").write_text(log1)
     (work / "server2.log").write_text(log2)
+    (work / "server3.log").write_text(log3)
+    (work / "server4.log").write_text(log4)
 
 
 if __name__ == "__main__":

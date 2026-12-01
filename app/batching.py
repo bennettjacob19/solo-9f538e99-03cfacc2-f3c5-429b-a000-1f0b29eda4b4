@@ -73,6 +73,26 @@ def manifest_hex(image_dir: Path) -> str:
     return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
 
 
+def roster_files(image_dir: Path, names: list[str]) -> list[Path]:
+    """Resolve a fixed image roster (add-on session) to sorted paths.
+
+    Names not present on disk resolve to a non-existent path; building such
+    a batch then reports the filename through BadImageError, exactly like a
+    corrupt original image, instead of silently changing the roster.
+    """
+    paths = [image_dir / name for name in names]
+    return sorted(paths, key=lambda p: p.name)
+
+
+def roster_manifest(image_dir: Path, names: list[str]) -> str:
+    """Fingerprint of a fixed roster (names + sizes), sorted by name."""
+    entries = [
+        f"{p.name}:{p.stat().st_size if p.is_file() else -1}"
+        for p in roster_files(image_dir, names)
+    ]
+    return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
+
+
 def shuffled_order(num_images: int, seed: int) -> list[int]:
     """Deterministic permutation of ``range(num_images)`` for the seed."""
     rng = random.Random(seed)
@@ -117,14 +137,27 @@ def build_batch(
     batch_size: int,
     batch_idx: int,
     build_delay: float = 0.0,
+    roster: list[str] | None = None,
 ) -> BatchResult:
     """Build one batch deterministically.
+
+    ``roster`` fixes the image list (names in the image directory) for an
+    add-on session. When it is ``None`` the directory listing is used. In
+    both cases the list is sorted by filename and shuffled with the seed,
+    so the same roster always yields the same batches. The roster keeps its
+    length even if a file is deleted afterwards (the name still resolves
+    to a path), so later batches are never reshaped; the missing file
+    surfaces as BadImageError instead.
 
     Raises :class:`BadImageError` (with all bad filenames in the batch)
     instead of returning partial data. The caller is expected to retry the
     same batch after the files are repaired.
     """
-    files = list_image_files(image_dir)
+    files = (
+        list_image_files(image_dir)
+        if roster is None
+        else roster_files(image_dir, roster)
+    )
     if not files:
         raise BadImageError([])
     order = shuffled_order(len(files), seed)
@@ -185,5 +218,38 @@ def build_batch(
     return BatchResult(batch_idx=batch_idx, items=items, sha256=digest)
 
 
-def total_batches(image_dir: Path, batch_size: int) -> int:
-    return len(plan_batches(len(list_image_files(image_dir)), batch_size))
+def batch_filenames(
+    image_dir: Path,
+    *,
+    seed: int,
+    batch_size: int,
+    batch_idx: int,
+    roster: list[str] | None = None,
+) -> list[str]:
+    """Filenames of one batch, in delivery (generation) order.
+
+    Pure function of the session parameters: used to attach generation-order
+    filenames to loss reports without reading any in-memory prefetch state.
+    """
+    files = (
+        list_image_files(image_dir)
+        if roster is None
+        else roster_files(image_dir, roster)
+    )
+    order = shuffled_order(len(files), seed)
+    spans = plan_batches(len(files), batch_size)
+    if not 0 <= batch_idx < len(spans):
+        raise IndexError(f"batch_idx {batch_idx} out of range (0..{len(spans) - 1})")
+    start, end = spans[batch_idx]
+    return [files[file_idx].name for file_idx in order[start:end]]
+
+
+def total_batches(
+    image_dir: Path, batch_size: int, roster: list[str] | None = None
+) -> int:
+    count = (
+        len(list_image_files(image_dir))
+        if roster is None
+        else len(roster)
+    )
+    return len(plan_batches(count, batch_size))
